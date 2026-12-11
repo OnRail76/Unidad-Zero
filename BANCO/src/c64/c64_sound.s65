@@ -1,0 +1,387 @@
+; ================================================================ sonido: la BSO del MSX en el SID
+; El reproductor es el del MSX (src/msx/sound.asm, traducido): escribe en un PSG virtual (vpsg).
+; Cada cuadro, psg2sid pasa ese PSG al SID: tono -> pulso al 50 %, ruido -> ruido, volumen ->
+; nivel de sostenido de la envolvente (con ataque y caída instantáneos; al subir, se vuelve a
+; disparar la puerta). Los registros de tono ya traen la frecuencia del SID (tools/uz_sid.py).
+
+; ---------------------------------------------------------------- música: la BSO del C64 de Tony
+; Flujos de registros del SID (tools/uz_sid.py) con referencias anidadas (pila de 4).
+mp      equ 1Ah                ; puntero del flujo (página cero)
+MSTK    equ 4
+
+; A = canción del núcleo (MUS_*): pista del C64 (en las fases, la de cada fase).
+mus_play:
+        php
+        sei
+        pha
+        tax
+        lda c64_mus_map,x
+        cpx #MUS_STAGE
+        beq .st
+        cpx #MUS_DARK
+        bne .go
+.st:    ldx phase
+        lda c64_stage_mus-1,x
+.go:    asl a
+        tax
+        lda c64_song_table,x
+        sta m_start
+        lda c64_song_table+1,x
+        sta m_start+1
+        ldy #0
+        lda m_start
+        sta mp
+        lda m_start+1
+        sta mp+1
+        lda (mp),y
+        sta m_loop
+        inc m_start
+        bne .s1
+        inc m_start+1
+.s1:    lda m_start
+        sta m_ptr
+        lda m_start+1
+        sta m_ptr+1
+        lda #0
+        sta m_wait
+        sta m_sp
+        ; registros a cero (la voz 3, si suena un efecto, se queda para él)
+        ldx #23
+.c:     sta m_reg,x
+        cpx #14
+        bcc .w
+        cpx #21
+        bcs .w
+        ldy sfx_on
+        bne .n
+.w:     sta 0D400h,x
+.n:     dex
+        bpl .c
+        lda #15
+        sta m_reg+24
+        sta 0D418h
+        lda #1
+        sta m_on
+        pla
+        plp
+        rts
+
+mus_stop:
+        php
+        sei
+        pha
+        lda #0
+        sta m_on
+        sta 0D404h
+        sta 0D40Bh
+        sta m_reg+4
+        sta m_reg+11
+        sta m_reg+18
+        lda sfx_on
+        bne .k
+        lda #0
+        sta 0D412h
+.k:     pla
+        plp
+        rts
+
+sfx_play:
+        php
+        sei
+        pha
+        lda _e
+        pha
+        lda _d
+        pha
+        lda _l
+        pha
+        lda _h
+        pha
+        lda _b
+        pha
+        tsx
+        lda 0106h,x              ; A de la llamada
+        jsr sfx_play_
+        pla
+        sta _b
+        pla
+        sta _h
+        pla
+        sta _l
+        pla
+        sta _d
+        pla
+        sta _e
+        pla
+        plp
+        rts
+
+snd_init:
+        lda #0
+        ldx #24
+.c:     sta 0D400h,x
+        sta m_reg,x
+        dex
+        bpl .c
+        lda #0Fh
+        sta 0D418h
+        ldx #15
+        lda #0
+.v:     sta vpsg,x
+        dex
+        bpl .v
+        sta m_on
+        sta sfx_on
+        sta sfx_ptr
+        sta sfx_ptr+1
+        sta sfx_pri
+        sta last_s+2
+        rts
+
+; Un cuadro de música (en la interrupción).
+m_tick: lda m_on
+        bne .on
+        rts
+.on:    lda m_wait
+        beq .run
+        dec m_wait
+        rts
+.run:   lda m_ptr
+        sta mp
+        lda m_ptr+1
+        sta mp+1
+.l:     ldy #0
+        lda (mp),y
+        cmp #0FFh
+        beq .end
+        cmp #80h
+        bcs .e
+        cmp #40h
+        bcs .ref
+        ; registro
+        tax
+        iny
+        lda (mp),y
+        jsr m_write
+        lda #2
+        jsr m_adv
+        jsr m_unit
+        jmp .l
+.e:     and #7Fh
+        sta m_wait
+        lda #1
+        jsr m_adv
+        jsr m_unit
+        lda mp
+        sta m_ptr
+        lda mp+1
+        sta m_ptr+1
+        rts
+.ref:   ldx m_sp
+        and #3Fh
+        sta zs1                  ; alto del desplazamiento
+        iny
+        lda (mp),y
+        pha                      ; bajo
+        iny
+        lda (mp),y
+        sta m_cnt,x
+        lda mp
+        clc
+        adc #3
+        sta m_rlo,x
+        lda mp+1
+        adc #0
+        sta m_rhi,x
+        inc m_sp
+        pla
+        clc
+        adc m_start
+        sta mp
+        lda zs1
+        adc m_start+1
+        sta mp+1
+        jmp .l
+.end:   lda m_loop
+        beq .stop
+        lda m_start
+        sta mp
+        lda m_start+1
+        sta mp+1
+        lda #0
+        sta m_sp
+        jmp .l
+.stop:  lda #0
+        sta m_on
+        sta 0D404h
+        sta 0D40Bh
+        lda sfx_on
+        bne .r
+        sta 0D412h
+.r:     rts
+; avanza el puntero A bytes
+m_adv:  clc
+        adc mp
+        sta mp
+        bcc .r
+        inc mp+1
+.r:     rts
+; una unidad acabada: cuenta en la referencia que la contiene (y las que acaban con ella)
+m_unit: ldx m_sp
+        beq .r
+        dec m_cnt-1,x
+        bne .r
+        lda m_rlo-1,x
+        sta mp
+        lda m_rhi-1,x
+        sta mp+1
+        dec m_sp
+        jmp m_unit
+.r:     rts
+; X = registro, A = valor. La voz 3 es del efecto mientras suena uno.
+m_write:
+        sta m_reg,x
+        cpx #14
+        bcc .w
+        cpx #21
+        bcs .w
+        ldy sfx_on
+        bne .r
+.w:     sta 0D400h,x
+.r:     rts
+
+; En la interrupción: guarda los registros del Z80 de la página cero (el bucle principal los usa).
+snd_tick:
+        ldx #13
+.s:     lda 02h,x
+        sta snd_zp,x
+        dex
+        bpl .s
+        jsr m_tick
+        jsr sfx_tick
+        jsr sfx_voice
+        ldx #13
+.r:     lda snd_zp,x
+        sta 02h,x
+        dex
+        bpl .r
+        rts
+
+; A = registro, E = valor (como el OUT del MSX). Deja A = E.
+psg_w:  and #15
+        tax
+        lda _e
+        sta vpsg,x
+        rts
+
+; PSG virtual -> SID
+; Efecto en la voz 3: el canal C del PSG virtual al SID; al acabar, la voz vuelve a la música.
+sfx_voice:
+        lda sfx_ptr
+        ora sfx_ptr+1
+        bne .on
+        lda sfx_on
+        beq .r
+        lda #0
+        sta sfx_on
+        sta last_s+2
+        ldx #20
+.rs:    lda m_reg,x
+        sta 0D400h,x
+        dex
+        cpx #14
+        bcs .rs
+.r:     rts
+.on:    lda #1
+        sta sfx_on
+psg2sid:
+        ldx #2                   ; canal C
+.ch:    stx zs0
+        ; frecuencia (ya del SID en los registros de tono)
+        txa
+        asl a
+        tay
+        lda vpsg,y
+        sta sid_fl,x
+        lda vpsg+1,y
+        sta sid_fh,x
+.same:  ; forma de onda: ruido / tono / nada (mezclador R7, 1 = apagado)
+        ldx zs0
+        lda vpsg+7
+        and nbit,x
+        bne .nn
+        lda #81h
+        jmp .w
+.nn:    lda vpsg+7
+        and tbit,x
+        bne .nt
+        lda #41h
+        jmp .w
+.nt:    lda #0
+.w:     sta zs1                  ; onda con puerta
+        ; volumen -> sostenido
+        lda vpsg+8,x
+        and #15
+        tay
+        lda amp_tab,y
+        ldy zs1
+        bne .hv
+        lda #0
+.hv:    sta snd_s
+        ; registros del SID de esta voz
+        ldy voice_ofs,x
+        lda zs1
+        bpl .tone
+        ; ruido: frecuencia de la tabla
+        lda vpsg+6
+        and #31
+        tax
+        lda noise_lo,x
+        sta 0D400h,y
+        lda noise_hi,x
+        sta 0D401h,y
+        ldx zs0
+        jmp .pw
+.tone:  lda sid_fl,x
+        sta 0D400h,y
+        lda sid_fh,x
+        sta 0D401h,y
+.pw:    lda #0
+        sta 0D402h,y
+        lda #8
+        sta 0D403h,y
+        lda #0
+        sta 0D405h,y             ; ataque y caída al instante
+        lda snd_s
+        asl a
+        asl a
+        asl a
+        asl a
+        sta 0D406h,y
+        lda snd_s
+        beq .off
+        cmp last_s,x
+        beq .k
+        bcc .k
+        ; sube: se vuelve a disparar
+        lda zs1
+        and #0FEh
+        sta 0D404h,y
+.k:     lda zs1
+        sta 0D404h,y
+        jmp .nx
+.off:   lda zs1
+        and #0FEh
+        sta 0D404h,y
+.nx:    lda snd_s
+        sta last_s,x
+        rts
+nbit:   db 8,16,32
+tbit:   db 1,2,4
+voice_ofs: db 0,7,14
+
+amp_tab:  db 0,0,0,0,1,1,1,2,3,4,5,7,9,10,13,15
+noise_lo: db 0FFh,0FFh,0F0h,0E0h,0D0h,0C0h,0B0h,0A0h,098h,090h,088h,080h,078h,070h,068h,060h
+          db 058h,050h,04Ch,048h,044h,040h,03Ch,038h,034h,030h,02Ch,028h,024h,020h,01Ch,018h
+noise_hi: db 0FFh,0FFh,0F0h,0E0h,0D0h,0C0h,0B0h,0A0h,098h,090h,088h,080h,078h,070h,068h,060h
+          db 058h,050h,04Ch,048h,044h,040h,03Ch,038h,034h,030h,02Ch,028h,024h,020h,01Ch,018h

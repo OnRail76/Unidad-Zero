@@ -1,0 +1,221 @@
+; Arnés de comparación (6502): lo mismo que hz80.asm con el núcleo traducido.
+ZX          equ 0
+        include "../const.inc"
+        include "hcfg.inc"
+LOG         equ 0E000h
+        org 07FFh
+img_start:
+        dw 0801h
+        dw .nx,10
+        db 9Eh,"2064",0
+.nx:    dw 0
+        org 0810h
+entry:  sei
+        lda #35h
+        sta 1
+        ldx #0FFh
+        txs
+        cld
+        lda #<ram_start
+        sta _l
+        lda #>ram_start
+        sta _h
+        lda #<(ram_end-ram_start)
+        sta _c
+        lda #>(ram_end-ram_start)
+        sta _b
+        lda #0
+        jsr memset
+        lda #34h
+        sta seed
+        lda #12h
+        sta seed+1
+        lda #50h
+        sta hiscore+1
+        lda #H_PHASE
+        sta dbg_phase
+        lda #H_INV
+        sta dbg_inv
+        lda #H_FAST
+        sta dbg_fast
+        jsr title_init
+        lda #0
+        sta h_n
+        sta h_n+1
+.loop:  jsr h_input
+        jsr tick
+        lda #H_BHP
+        beq .nb
+        lda boss_state
+        cmp #BS_FIGHT
+        bne .nb
+        lda boss_hp
+        cmp #H_BHP
+        bcc .nb
+        lda #H_BHP
+        sta boss_hp
+.nb:
+        jsr h_sum
+        inc h_n
+        bne .q
+        inc h_n+1
+.q:     lda h_n+1
+        cmp #H_TICKS/256
+        bne .loop
+        lda h_n
+        cmp #H_TICKS&255
+        bne .loop
+        lda #0AAh
+        sta h_done
+.fin:   jmp .fin
+
+tick:   inc frame_cnt
+        bne .t
+        inc frame_cnt+1
+.t:     lda game_state
+        asl a
+        tax
+        lda state_code+1,x
+        pha
+        lda state_code,x
+        pha
+        rts
+state_code: dw st_title-1,st_play-1,st_play-1,st_clear-1,st_over-1,st_victory-1
+
+h_input:
+        lda joy
+        sta joy_prev
+        lda h_n
+        and #15
+        bne .k
+        ; h_seed = h_seed*5 + 3619
+        lda h_seed
+        sta _ta2
+        lda h_seed+1
+        sta _tf
+        asl h_seed
+        rol h_seed+1
+        asl h_seed
+        rol h_seed+1
+        clc
+        lda h_seed
+        adc _ta2
+        sta h_seed
+        lda h_seed+1
+        adc _tf
+        sta h_seed+1
+        clc
+        lda h_seed
+        adc #<3619
+        sta h_seed
+        lda h_seed+1
+        adc #>3619
+        sta h_seed+1
+        and #15
+        tax
+        lda h_keys,x
+        sta h_in
+.k:     lda h_in
+        sta joy
+        lda joy_prev
+        eor #0FFh
+        and joy
+        sta joy_new
+        rts
+h_keys: db 10h,11h,12h,14h,18h,15h,16h,19h,1Ah,00h,01h,02h,04h,08h,10h,30h
+
+h_sum:  lda #<ram_start
+        sta _l
+        lda #>ram_start
+        sta _h
+        ldx #0            ; E
+        lda #0
+        sta _d
+        lda #<(ram_end-ram_start)
+        sta _c
+        lda #>(ram_end-ram_start)
+        sta _b
+        ldy #0
+.s:     txa
+        clc
+        adc (_l),y
+        tax
+        lda (_l),y
+        eor _d
+        cmp #80h
+        rol a
+        sta _d
+        inc _l
+        bne .a
+        inc _h
+.a:     lda _c
+        bne .b
+        dec _b
+.b:     dec _c
+        lda _c
+        ora _b
+        bne .s
+        lda h_n
+        asl a
+        sta _l
+        lda h_n+1
+        rol a
+        clc
+        adc #>LOG
+        sta _h
+        ldy #0
+        txa
+        sta (_l),y
+        iny
+        lda _d
+        sta (_l),y
+        rts
+
+lay_phase_begin:
+lay_phase_gfx:
+lay_phase_show:
+lay_frame:
+mus_play:
+mus_stop:
+sfx_play:
+        rts
+title_init:
+        lda #0
+        sta game_state
+        sta paused
+        rts
+st_title:
+        lda joy_new
+        and #30h
+        bne .g
+        rts
+.g:     jmp new_game
+victory:
+        jsr update_hiscore
+        lda #GS_VICTORY
+        sta game_state
+        rts
+st_victory:
+        lda joy_new
+        and #30h
+        bne .g
+        rts
+.g:     jmp title_init
+
+        include "../boss_geo.inc"
+        include "../c64/z80rt.s65"
+        include "../c64/core_mano.s65"
+        include "../../build/core6502.s65"
+code_end:
+        assert code_end <= 4000h
+        org 4000h
+        include "../data.inc"
+        include "../music.inc"
+data_end:
+RAM_ORG     equ 0A000h
+        include "../ram.inc"
+h_n:    ds 2
+h_seed: ds 2
+h_in:   ds 1
+h_done: ds 1
+img_end:

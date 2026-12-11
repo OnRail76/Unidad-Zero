@@ -1,0 +1,44 @@
+UNIDAD ZERO — JINGLES PSG MSX
+Tony C. Ware / música original para el proyecto — diciembre 2026
+
+PIEZAS
+  fase_superada: 126 frames / 2,52 s / 587 bytes de datos de juego.
+  titulo:        270 frames / 5,40 s / 1759 bytes de datos de juego.
+Ambas son one-shot, sin bucle, y terminan en silencio.
+Estética arcade espacial de 8 bits: melodía de pulso, bajo y armonía,
+percusión de ruido compartida con canal C. Sin SCC, FM ni samples.
+
+FORMATOS
+PSG/*.psg : volcado estándar PSG con cabecera de 16 bytes, 50 Hz.
+VGM/*.vgm : VGM 1.51, AY8910 a 1.789.773 Hz, esperas de 882 muestras.
+Audio/*.wav : escucha de referencia, síntesis aproximada AY, mono 44,1 kHz.
+Integracion/*.bin : datos sin cabecera listos para incluir en ROM.
+Integracion/player_z80.asm : reproductor compacto para VBlank de 50 Hz.
+Fuente/generar.py : composición por eventos y exportador reproducible.
+
+INTEGRACIÓN Z80
+  1. Reserva 2 bytes RAM para uz_ptr. Define su dirección antes de incluir
+     player_z80.asm. Coloca los dos BIN junto al ASM y ajusta incbin si procede.
+  2. CALL uz_init al inicializar el sonido.
+  3. CALL uz_play_title al entrar al título, o CALL uz_play_clear al superar fase.
+  4. CALL uz_tick en cada VBlank PAL (50 Hz). Reproduce en segundo plano de juego.
+  5. CALL uz_stop para interrumpir. uz_ptr=0 indica que el reproductor terminó.
+     El último frame es silencio; el siguiente tick procesa el fin de canción.
+  6. Mientras suene, suspende otras escrituras de música/SFX al PSG (o integra
+     un árbitro de canales); estas piezas usan los tres canales. R7 conserva los
+     bits 6 y 7 del hardware y no se escriben R14/R15. Serializa el acceso a PSG
+     y a uz_ptr para evitar interrupciones concurrentes durante las escrituras.
+  En 60 Hz llama al tick de 50 Hz en 5 de cada 6 VBlanks mediante un acumulador
+  (o usa temporización equivalente), no directamente en todos los VBlanks.
+
+FORMATO BIN
+  00..0A, valor: escribe un registro; FF: termina frame; FD: termina pieza.
+  Registros inicializados en el primer frame; sin uso de envolvente hardware.
+  Las dos secuencias suman 2346 bytes, sin contar código del reproductor.
+  Incluido también un header C con los mismos datos para motores en C.
+
+COMPROBACIÓN
+  Se ha comprobado por software la decodificación completa de ambos BIN y que
+  coinciden con la partitura de registros; última trama con R8/R9/R10 a cero.
+  WAV sintetizados desde los registros. No se ha ejecutado el reproductor en
+  openMSX ni en hardware real; requiere prueba en el motor del juego.

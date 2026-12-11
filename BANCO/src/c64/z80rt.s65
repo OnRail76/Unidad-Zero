@@ -1,0 +1,57 @@
+; ================================================================ apoyo del núcleo traducido (Z80 -> 6502)
+; Registros del Z80 en página cero (cada par, puntero válido para (zp),y). Ver tools/z80to6502.py.
+_c      equ 02h
+_b      equ 03h
+_e      equ 04h
+_d      equ 05h
+_l      equ 06h
+_h      equ 07h
+_ixl    equ 08h
+_ixh    equ 09h
+_iyl    equ 0Ah
+_iyh    equ 0Bh
+_ta     equ 0Ch          ; A guardado por el traductor
+_tf     equ 0Dh
+_ta2    equ 0Eh
+_tp     equ 0Fh
+
+; Máscaras para "bit n,a" (bit abs: Z sin tocar A)
+_bits:  db 1,2,4,8,16,32,64,128
+
+; LDIR: BC bytes de (HL) a (DE); deja HL y DE detrás del bloque y BC = 0. Conserva A.
+_ldir:  sta _ta2
+        ldy #0
+        ldx _b
+        beq .part
+.pg:    lda (_l),y
+        sta (_e),y
+        iny
+        bne .pg
+        inc _h
+        inc _d
+        dex
+        bne .pg
+.part:  ldx _c
+        beq .done
+.p2:    lda (_l),y
+        sta (_e),y
+        iny
+        dex
+        bne .p2
+        tya
+        clc
+        adc _l
+        sta _l
+        bcc .a1
+        inc _h
+.a1:    tya
+        clc
+        adc _e
+        sta _e
+        bcc .done
+        inc _d
+.done:  lda #0
+        sta _c
+        sta _b
+        lda _ta2
+        rts

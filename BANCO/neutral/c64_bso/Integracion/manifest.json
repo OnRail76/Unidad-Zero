@@ -1,0 +1,224 @@
+{
+  "PAL": {
+    "load": "$2000",
+    "last": "$A70B",
+    "bytes": 34572,
+    "done_address": "$209F",
+    "worst_tested_instructions_per_tick": 692,
+    "tracks": [
+      {
+        "id": 0,
+        "key": "titulo",
+        "title": "Unidad Zero - Title",
+        "seconds": 5.4,
+        "loop": false,
+        "stream_bytes": 999,
+        "individual_bytes": 1161
+      },
+      {
+        "id": 1,
+        "key": "star_interceptor",
+        "title": "Star Interceptor",
+        "seconds": 24.62,
+        "loop": true,
+        "stream_bytes": 6083,
+        "individual_bytes": 6245
+      },
+      {
+        "id": 2,
+        "key": "nebula_frontier",
+        "title": "Nebula Frontier",
+        "seconds": 26.66,
+        "loop": true,
+        "stream_bytes": 6553,
+        "individual_bytes": 6715
+      },
+      {
+        "id": 3,
+        "key": "orbital_siege",
+        "title": "Orbital Siege",
+        "seconds": 22.06,
+        "loop": true,
+        "stream_bytes": 6028,
+        "individual_bytes": 6190
+      },
+      {
+        "id": 4,
+        "key": "boss",
+        "title": "Boss - Red Alert",
+        "seconds": 10.66,
+        "loop": true,
+        "stream_bytes": 2983,
+        "individual_bytes": 3145
+      },
+      {
+        "id": 5,
+        "key": "fase_superada",
+        "title": "Stage Clear",
+        "seconds": 2.52,
+        "loop": false,
+        "stream_bytes": 471,
+        "individual_bytes": 633
+      },
+      {
+        "id": 6,
+        "key": "game_over",
+        "title": "Game Over",
+        "seconds": 3.8,
+        "loop": false,
+        "stream_bytes": 509,
+        "individual_bytes": 671
+      },
+      {
+        "id": 7,
+        "key": "victoria",
+        "title": "Final Victory",
+        "seconds": 9.2,
+        "loop": false,
+        "stream_bytes": 1587,
+        "individual_bytes": 1749
+      },
+      {
+        "id": 8,
+        "key": "machine_uprising",
+        "title": "Machine Uprising",
+        "seconds": 23.14,
+        "loop": true,
+        "stream_bytes": 4682,
+        "individual_bytes": 4844
+      },
+      {
+        "id": 9,
+        "key": "final_assault",
+        "title": "Final Assault",
+        "seconds": 20.86,
+        "loop": true,
+        "stream_bytes": 4497,
+        "individual_bytes": 4659
+      }
+    ]
+  },
+  "NTSC": {
+    "load": "$2000",
+    "last": "$B263",
+    "bytes": 37476,
+    "done_address": "$209F",
+    "worst_tested_instructions_per_tick": 692,
+    "tracks": [
+      {
+        "id": 0,
+        "key": "titulo",
+        "title": "Unidad Zero - Title",
+        "seconds": 5.4,
+        "loop": false,
+        "stream_bytes": 1168,
+        "individual_bytes": 1330
+      },
+      {
+        "id": 1,
+        "key": "star_interceptor",
+        "title": "Star Interceptor",
+        "seconds": 24.616666666666667,
+        "loop": true,
+        "stream_bytes": 6832,
+        "individual_bytes": 6994
+      },
+      {
+        "id": 2,
+        "key": "nebula_frontier",
+        "title": "Nebula Frontier",
+        "seconds": 26.666666666666668,
+        "loop": true,
+        "stream_bytes": 7011,
+        "individual_bytes": 7173
+      },
+      {
+        "id": 3,
+        "key": "orbital_siege",
+        "title": "Orbital Siege",
+        "seconds": 22.066666666666666,
+        "loop": true,
+        "stream_bytes": 6506,
+        "individual_bytes": 6668
+      },
+      {
+        "id": 4,
+        "key": "boss",
+        "title": "Boss - Red Alert",
+        "seconds": 10.666666666666666,
+        "loop": true,
+        "stream_bytes": 3017,
+        "individual_bytes": 3179
+      },
+      {
+        "id": 5,
+        "key": "fase_superada",
+        "title": "Stage Clear",
+        "seconds": 2.5166666666666666,
+        "loop": false,
+        "stream_bytes": 522,
+        "individual_bytes": 684
+      },
+      {
+        "id": 6,
+        "key": "game_over",
+        "title": "Game Over",
+        "seconds": 3.8,
+        "loop": false,
+        "stream_bytes": 571,
+        "individual_bytes": 733
+      },
+      {
+        "id": 7,
+        "key": "victoria",
+        "title": "Final Victory",
+        "seconds": 9.2,
+        "loop": false,
+        "stream_bytes": 1819,
+        "individual_bytes": 1981
+      },
+      {
+        "id": 8,
+        "key": "machine_uprising",
+        "title": "Machine Uprising",
+        "seconds": 23.133333333333333,
+        "loop": true,
+        "stream_bytes": 5020,
+        "individual_bytes": 5182
+      },
+      {
+        "id": 9,
+        "key": "final_assault",
+        "title": "Final Assault",
+        "seconds": 20.866666666666667,
+        "loop": true,
+        "stream_bytes": 4830,
+        "individual_bytes": 4992
+      }
+    ]
+  },
+  "routing": {
+    "stage_count": 5,
+    "stage_music_ids": [
+      1,
+      2,
+      3,
+      8,
+      9
+    ],
+    "title": 0,
+    "boss": 4,
+    "stage_clear": 5,
+    "game_over": 6,
+    "final_victory": 7,
+    "random_default": false,
+    "stage_clear_after": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "victory_after": 5,
+    "restart_on_life_lost": false
+  }
+}

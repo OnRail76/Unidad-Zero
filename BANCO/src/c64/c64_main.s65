@@ -1,0 +1,1998 @@
+; ================================================================ Unidad Zero - Commodore 64 (PAL)
+; Capa de la máquina para el núcleo común (traducido de Z80 a 6502 por tools/z80to6502.py).
+;
+; Memoria: código y datos desde 0801h; RAM del juego en E000h (bajo el KERNAL); VIC en el banco 3: pantalla en C000h,
+; caracteres en C800h (0-63 comunes, 64-127 la fase, 128-255 el jefe), sprites en D000h (bajo la E/S).
+; Pantalla: modo de caracteres multicolor; área de juego en las filas 3-20, columnas 4-35; marcador
+; en las filas 1 y 22. Scroll fino por $D016 (solo en las filas del área de juego) y un carácter
+; entero cada 8 pasos, reescribiendo el área detrás del haz (sin parpadeo ni doble pantalla).
+; Sprites: 0 y 1 tapan los bordes del área (negros, ampliados); 2-7 multiplexados por raster.
+ZX          equ 0
+        include "../const.inc"
+        include "../c64_cfg.inc"
+
+SCR         equ 0C000h
+CHR         equ 0C800h
+SPR         equ 0D000h
+SPR_PTR0    equ (SPR-0C000h)/64
+COLRAM      equ 0D800h
+PF_SCR      equ SCR+3*40+4
+PF_COL      equ COLRAM+3*40+4
+L_PF        equ 04Ah          ; última línea antes del área de juego
+L_PF0       equ 04Bh          ; primera línea del área de juego
+L_BOT       equ 0DBh
+L_TOP       equ 008h
+NSLOT       equ 6             ; sprites 2-7 para los actores
+OBJ_MAX     equ 24
+EV_MAX      equ 36
+SPR_LEAD    equ 8             ; el sprite se escribe 8 líneas antes de su primera línea
+SPR_GAP     equ 21+SPR_LEAD+2 ; y el mismo sprite no se reutiliza hasta que el anterior acabó
+
+; ---------------------------------------------------------------- página cero de la capa
+zp0     equ 10h
+zp1     equ 11h
+zp2     equ 12h
+zp3     equ 13h
+zp4     equ 14h
+zp5     equ 15h
+zp6     equ 16h
+zp7     equ 17h
+zs0     equ 18h               ; de la interrupción
+zs1     equ 19h
+
+        org 07FFh
+img_start:
+        dw 0801h
+        dw .nx,2026
+        db 9Eh,"2064",0
+.nx:    dw 0
+        org 0810h
+entry:  sei
+        cld
+        ldx #0FFh
+        txs
+        lda #35h              ; sin ROM; E/S a la vista
+        sta 1
+        lda #7Fh
+        sta 0DC0Dh            ; sin interrupciones de las CIA
+        sta 0DD0Dh
+        lda 0DC0Dh
+        lda 0DD0Dh
+        lda #0
+        sta 0D01Ah
+        sta 0D015h
+        sta 0D020h
+        sta 0D021h
+        ; RAM del juego a cero
+        lda #<ram_start
+        sta _l
+        lda #>ram_start
+        sta _h
+        lda #<(c64_ram_end-ram_start)
+        sta _c
+        lda #>(c64_ram_end-ram_start)
+        sta _b
+        lda #0
+        jsr memset
+        ; VIC: banco 3, pantalla C000h, caracteres C800h
+        lda 0DD02h
+        ora #3
+        sta 0DD02h
+        lda 0DD00h
+        and #0FCh
+        sta 0DD00h
+        lda #02h
+        sta 0D018h
+        lda #18h
+        sta 0D016h
+        lda #1Bh
+        sta 0D011h
+        jsr cls
+        lda #0FFh
+        sta ev_line
+        sta ev_line+EV_MAX
+        jsr spr_init
+        jsr snd_init
+        lda #34h
+        sta seed
+        lda #12h
+        sta seed+1
+        lda #50h
+        sta hiscore+1
+        ; interrupción de raster
+        lda #<irq
+        sta 0FFFEh
+        lda #>irq
+        sta 0FFFFh
+        lda #<nmi
+        sta 0FFFAh
+        lda #>nmi
+        sta 0FFFBh
+        lda #L_TOP
+        sta 0D012h
+        lda #1
+        sta 0D019h
+        sta 0D01Ah
+        jsr title_init
+        cli
+
+; ---------------------------------------------------------------- bucle principal
+; Cada vuelta: tantos pasos de juego como cuadros han pasado (máx. 4) y un dibujo.
+main_loop:
+.w:     lda vbl
+        bne .go
+        inc idle
+        bne .w
+        inc idle+1
+        jmp .w
+.go:
+        cmp #5
+        bcc .n
+        lda #4
+.n:     sta nticks
+        sei
+        lda vbl
+        sec
+        sbc nticks
+        sta vbl
+        cli
+.t:     jsr tick
+        dec nticks
+        bne .t
+        lda game_state
+        cmp #GS_TITLE
+        beq .ti
+        cmp #GS_VICTORY
+        beq .ti
+        jsr render
+        jmp main_loop
+.ti:    jsr spr_title
+        jmp main_loop
+
+tick:   inc frame_cnt
+        bne .t
+        inc frame_cnt+1
+.t:     jsr read_input
+        lda game_state
+        asl a
+        tax
+        lda state_code+1,x
+        pha
+        lda state_code,x
+        pha
+        rts
+state_code: dw st_title-1,st_play-1,st_play-1,st_clear-1,st_over-1,st_victory-1
+
+nmi:    rti
+
+; ---------------------------------------------------------------- interrupción de raster
+; Fin del cuadro (L_TOP): contadores, música, sprites del cuadro nuevo. Luego, por orden de línea:
+; inicio del área (scroll fino), tapas de los bordes, actores y fin del área (marcador quieto).
+irq:    pha
+        txa
+        pha
+        tya
+        pha
+        lda #1
+        sta 0D019h
+        lda irq_top
+        beq .gen
+        ; ---- principio del cuadro
+        lda #0
+        sta irq_top
+        inc vbl
+        inc fcount
+        lda #18h
+        sta 0D016h
+        lda #L_PF
+        sta 0D003h
+        sta 0D001h
+        ; sprites del cuadro: la lista preparada, si la hay
+        lda ol_ready
+        beq .old
+        lda #0
+        sta ol_ready
+        lda ol_back
+        eor #1
+        sta ol_back
+.old:   lda ol_back
+        beq .o0
+        lda #EV_MAX
+.o0:    sta ei
+        ldx #14
+        lda #0
+.hide:  sta 0D001h,x
+        dex
+        dex
+        cpx #4
+        bcs .hide
+        cli                     ; la música puede tardar: deja pasar las demás
+        jsr snd_tick
+        sei
+.gen:   jsr irq_events
+        pla
+        tay
+        pla
+        tax
+        pla
+        rti
+
+; Programa del cuadro: sucesos ordenados por línea (ev_line, ev_kind, ev_arg) a partir de ev_base:
+; 0 = inicio del área (scroll fino), 1 = tapa (arg = siguiente Y), 2 = fin del área, 3 = sprite (arg = objeto).
+irq_events:
+.loop:  ldx ei
+        lda ev_line,x
+        cmp #0FFh
+        beq .top
+        sta zs1
+        lda ev_kind,x
+        cmp #3
+        bne .exact
+        lda 0D012h               ; sprites: con margen
+        clc
+        adc #4
+        cmp zs1
+        bcc .set
+        bcs .now
+.exact: lda 0D012h               ; cambios de registro: en su línea
+        cmp zs1
+        bcc .set
+.now:   ; toca: atenderlo
+        inc ei
+        lda ev_kind,x
+        beq .pf
+        cmp #3
+        beq .spr
+        cmp #1
+        beq .mask
+        cmp #4
+        beq .mfix
+        cmp #5
+        beq .mres
+        ; fin del área: marcador quieto
+        lda #18h
+        sta 0D016h
+        jmp .loop
+.mfix:  lda #18h|4                ; fila con mensaje: quieta
+        sta 0D016h
+        jmp .loop
+.mres:  lda xs_frame
+        ora #18h
+        sta 0D016h
+        jmp .loop
+.mask:  lda ev_arg,x
+        sta 0D001h
+        sta 0D003h
+        jmp .loop
+.pf:    ; scroll fino de este cuadro según la lógica (50 por segundo), sin adelantarse a lo pintado
+        lda xs_at
+        sec
+        sbc fcount
+        beq .tk
+        bpl .kp
+.tk:    lda col_pend
+        sta col_cur
+.kp:    lda game_state
+        beq .x00                 ; título
+        cmp #GS_VICTORY
+        beq .x00
+        lda msg_ptr              ; con un mensaje en pantalla, el área va de 8 en 8 (letras enteras)
+        ora msg_ptr+1
+        ora msg2_ptr
+        ora msg2_ptr+1
+        beq .nm
+        lda #4
+        jmp .xp
+.nm:    lda scroll_on
+        beq .x7
+        lda scroll_col
+        sec
+        sbc col_cur
+        bne .x0
+        lda scroll_cnt
+        sec
+        sbc #1
+        jmp .xp
+.x0:
+.x00:   lda #0
+        jmp .xp
+.x7:    lda #7
+.xp:    sta xs_frame
+        ora #18h
+        sta 0D016h
+        jmp .loop
+.spr:   ldy ev_arg,x
+        ldx o_s2,y               ; lo urgente primero: Y y X
+        lda o_y,y
+        sta 0D001h,x
+        lda o_x,y
+        sta 0D000h,x
+        ldx o_slot,y
+        lda o_fr,y
+        sta SCR+3F8h,x
+        lda o_col,y
+        sta 0D027h,x
+        lda o_msb,y
+        beq .lo
+        lda 0D010h
+        ora bitmask,x
+        sta 0D010h
+        jmp .loop
+.lo:    lda bitmask,x
+        eor #0FFh
+        and 0D010h
+        sta 0D010h
+        jmp .loop
+.set:   lda zs1
+        sta 0D012h
+        ; ¿ha pasado mientras tanto?
+        lda 0D012h
+        cmp zs1
+        bcs .loop
+        rts
+.top:   lda #1
+        sta irq_top
+        lda #L_TOP
+        sta 0D012h
+        rts
+
+bitmask: db 1,2,4,8,16,32,64,128
+
+; ---------------------------------------------------------------- sprites: preparación
+spr_init:
+        ; copia los fotogramas a D000h (bajo la E/S)
+        sei
+        lda #34h
+        sta 1
+        lda #<spr_data
+        sta zp0
+        lda #>spr_data
+        sta zp1
+        lda #<SPR
+        sta zp2
+        lda #>SPR
+        sta zp3
+        ldx #(SPR_FRAMES*64+255)/256
+        ldy #0
+.c:     lda (zp0),y
+        sta (zp2),y
+        iny
+        bne .c
+        inc zp1
+        inc zp3
+        dex
+        bne .c
+        lda #35h
+        sta 1
+        ; tapas de los bordes: sprites 0 y 1, negros, ampliados en vertical, por delante
+        lda #SPR_PTR0+SPF_MASK
+        sta SCR+3F8h
+        sta SCR+3F9h
+        lda #56
+        sta 0D000h
+        lda #(312)&255
+        sta 0D002h
+        lda #2
+        sta 0D010h
+        lda #0
+        sta 0D027h
+        sta 0D028h
+        sta 0D01Bh
+        sta 0D01Dh
+        lda #3
+        sta 0D017h
+        lda #0FCh
+        sta 0D01Ch
+        lda #SPR_D025
+        sta 0D025h
+        lda #SPR_D026
+        sta 0D026h
+        lda #0FFh
+        sta 0D015h
+        rts
+
+; Paleta MSX -> C64 (los colores con +16 ya son del C64)
+msx2c64: db 0,0,5,13,6,14,2,3,10,10,7,7,5,4,15,1
+
+; Lista de sprites del cuadro siguiente, directamente en ob_* (y de sprite, x de 9 bits, fotograma,
+; color), con lo mismo que la lista del MSX: jugador, enemigos, balas, cápsula, explosiones, llama,
+; misil y la chispa de aviso del jefe. Los actores anclados al suelo siguen el scroll fino.
+OBY         equ 4Ah            ; y del área + 4Ah = registro Y del sprite
+OBX         equ 60             ; x + 60 = registro X (con el área en la columna 4 y el scroll fino a mitad)
+spr_frame:
+        lda #0
+        sta ob_n
+        ; jugador
+        lda pdead
+        bne .e0
+        lda pinv
+        and #4
+        bne .e0
+        lda py+1
+        ldx px+1
+        ldy #SP_ROBOT_RA/4
+        lda pdir
+        bpl .pr
+        ldy #SP_ROBOT_LA/4
+.pr:    sty zp2
+        lda #C64_ROBOT
+        ldy shield
+        beq .ps
+        lda #3
+.ps:    sta zp3
+        lda py+1
+        jsr ob_add
+        ; llama del propulsor
+        lda game_state
+        cmp #GS_PLAY
+        beq .fl
+        cmp #GS_CLEAR
+        bne .e0
+.fl:    lda frame_cnt
+.m9:    cmp #9
+        bcc .m9e
+        sbc #9
+        jmp .m9
+.m9e:   ldy #0
+        cmp #3
+        bcc .fg
+        iny
+        cmp #6
+        bcc .fg
+        iny
+.fg:    lda flame_c64,y
+        sta zp3
+        lda pdir
+        bmi .fll
+        tya
+        clc
+        adc #SP_FLAME1/4
+        sta zp2
+        lda px+1
+        sec
+        sbc #4
+        tax
+        lda #0
+        sbc #0
+        sta zp4                  ; x negativa
+        jmp .fla
+.fll:   tya
+        clc
+        adc #SP_FLAMEL1/4
+        sta zp2
+        lda px+1
+        clc
+        adc #12
+        tax
+        lda #0
+        adc #0
+        sta zp4
+.fla:   lda py+1
+        clc
+        adc #9
+        jsr ob_addx
+.e0:    ; enemigos
+        ldx #0
+.e:     stx zp6
+        lda enemies+E_TYPE,x
+        cmp #0FFh
+        beq .en
+        tay
+        lda fam_c64,y
+        sta zp3
+        lda enemies+E_FLAGS,x
+        bpl .nf
+        lda #1                   ; destello al recibir daño
+        sta zp3
+.nf:    lda fam_fr,y
+        sta zp2
+        cpy #FAM_FLOWER
+        bne .an
+        lda enemies+E_STATE,x
+        jmp .af
+.an:    lda enemies+E_ANIM,x
+        lsr a
+        lsr a
+        lsr a
+.af:    and #1
+        clc
+        adc zp2
+        sta zp2
+        ; anclados: con el scroll fino
+        lda enemies+E_FLAGS,x
+        and #2
+        beq .nfree
+        lda enemies+E_X,x
+        clc
+        adc xs_new
+        sec
+        sbc #4
+        sta zp5
+        lda enemies+E_Y,x
+        ldx zp5
+        jmp .ea
+.nfree: lda enemies+E_Y,x
+        ldy enemies+E_X,x
+        tax
+        tya
+        stx zp5
+        tax
+        lda zp5
+.ea:    jsr ob_add
+.en:    lda zp6
+        clc
+        adc #ENEMY_SZ
+        tax
+        cpx #ENEMY_N*ENEMY_SZ
+        bcc .e
+        ; balas
+        lda #SP_EBULLET/4
+        sta zp2
+        lda #1
+        sta zp3
+        ldx #0
+.b:     stx zp6
+        lda bullets+B_ACT,x
+        beq .bn
+        lda bullets+B_Y,x
+        ldy bullets+B_X,x
+        sta zp5
+        tya
+        tax
+        lda zp5
+        jsr ob_add
+.bn:    lda zp6
+        clc
+        adc #BUL_SZ
+        tax
+        cpx #BUL_N*BUL_SZ
+        bcc .b
+        ; cápsula
+        lda cap_act
+        beq .cn
+        ldy cap_type
+        lda cap_c64,y
+        sta zp3
+        tya
+        asl a
+        clc
+        adc #SP_CAPP/4
+        sta zp2
+        ldx cap_x
+        lda cap_y
+        jsr ob_add
+.cn:    ; explosiones
+        ldx #0
+.x:     stx zp6
+        lda expls,x
+        beq .xn
+        ldy #0
+        cmp #13
+        bcs .xs
+        iny
+        cmp #7
+        bcs .xs
+        iny
+.xs:    tya
+        clc
+        adc #SP_EXPL0/4
+        sta zp2
+        lda expl_c64,y
+        sta zp3
+        lda expls+2,x
+        ldy expls+1,x
+        sta zp5
+        tya
+        tax
+        lda zp5
+        jsr ob_add
+.xn:    lda zp6
+        clc
+        adc #EXPL_SZ
+        tax
+        cpx #EXPL_N*EXPL_SZ
+        bcc .x
+        ; misil
+        lda mis_act
+        beq .mn
+        lda #SP_MISD/4
+        ldy mis_state
+        beq .md
+        lda #SP_MISF/4
+.md:    ldy mis_dir
+        bpl .mr
+        clc
+        adc #(SP_MISFL-SP_MISF)/4
+.mr:    sta zp2
+        lda #7
+        sta zp3
+        ldx mis_x
+        lda mis_y
+        jsr ob_add
+.mn:    ; chispa de aviso del jefe (rutina del núcleo, formato del MSX en sat_buf)
+        lda #<sat_buf
+        sta _ixl
+        lda #>sat_buf
+        sta _ixh
+        lda #0
+        sta _b
+        jsr boss_sprites
+        lda _b
+        beq .so
+        lda sat_buf+2
+        lsr a
+        lsr a
+        sta zp2
+        lda #7
+        sta zp3
+        ldx sat_buf+1
+        lda sat_buf
+        sec
+        sbc #PF_Y-1
+        jsr ob_add
+        lda _b
+        cmp #2
+        bcc .so
+        lda sat_buf+6
+        lsr a
+        lsr a
+        sta zp2
+        ldx sat_buf+5
+        lda sat_buf+4
+        sec
+        sbc #PF_Y-1
+        jsr ob_add
+.so:    jsr spr_sort
+        jmp spr_assign
+
+; A = y del área, X = x de pantalla (0-255), zp2 = fotograma, zp3 = color.
+ob_add: ldy #0
+        sty zp4
+; ... con zp4 = 1 si la x es negativa (8 bits altos = FFh)
+ob_addx:
+        ldy ob_n
+        cpy #OBJ_MAX
+        bcs .r
+        clc
+        adc #OBY
+        sta ob_y,y
+        txa
+        clc
+        adc #OBX
+        sta ob_x,y
+        lda #0
+        adc #0
+        sec
+        sbc zp4                  ; x negativa: resta 256
+        and #1
+        sta ob_msb,y
+        lda zp2
+        clc
+        adc #SPR_PTR0
+        sta ob_fr,y
+        lda zp3
+        sta ob_col,y
+        inc ob_n
+.r:     rts
+
+fam_fr:    db SP_BAT_A/4,SP_WASP_A/4,SP_WOLF_A/4,SP_SCORPION_A/4,SP_SERPENT_A/4,SP_LION_A/4,SP_FLOWER_A/4
+fam_c64:   db C64_BAT,C64_WASP,C64_WOLF,C64_SCORPION,C64_SERPENT,C64_LION,C64_FLOWER
+cap_c64:   db 10,14
+expl_c64:  db 7,10,2
+flame_c64: db 10,7,8
+
+spr_sort:
+        ldx #0
+.i0:    cpx ob_n
+        bcs .s
+        txa
+        sta ob_ord,x
+        inx
+        jmp .i0
+.s:     ldx #1
+.i:     cpx ob_n
+        bcc .go
+        rts
+.go:    stx zp3
+        lda ob_ord,x
+        sta zp0
+        tay
+        lda ob_y,y
+        sta zp1
+.j:     cpx #0
+        beq .pl
+        ldy ob_ord-1,x
+        lda ob_y,y
+        cmp zp1
+        bcc .pl
+        beq .pl
+        lda ob_ord-1,x
+        sta ob_ord,x
+        dex
+        jmp .j
+.pl:    lda zp0
+        sta ob_ord,x
+        ldx zp3
+        inx
+        jmp .i
+
+; Reparte los objetos ordenados en los sprites 2-7 (uno libre que haya acabado 24 líneas antes);
+; los que no caben, fuera. Escribe la lista que no se está mostrando y la marca como lista.
+spr_assign:
+        jsr fx_build
+        sei
+        lda #0
+        sta ol_ready
+        lda ol_back
+        eor #1
+        sta ol_w                ; lista que se escribe (la que no se ve)
+        cli
+        ldx #NSLOT-1
+        lda #0
+.cl:    sta sl_end,x
+        dex
+        bpl .cl
+        lda ol_w
+        beq .b0
+        lda #OBJ_MAX
+.b0:    sta zp4                 ; índice de salida de objetos
+        lda ol_w
+        beq .e0
+        lda #EV_MAX
+.e0:    sta zp7                 ; índice de salida de sucesos
+        lda #0
+        sta zp3                 ; i ordenado
+        sta zp6                 ; siguiente suceso fijo
+.a:     ldx zp3
+        cpx ob_n
+        bcs .done
+        ldy ob_ord,x
+        sty zp5
+        lda ob_y,y
+        sta zp1
+        cmp #L_PF0-21
+        bcc .skip
+        cmp #0F8h
+        bcs .skip
+        ldx #NSLOT
+        lda sl_next
+        sta zp2
+.f:     ldy zp2
+        lda sl_end,y
+        cmp zp1
+        bcc .got
+        beq .got
+        iny
+        cpy #NSLOT
+        bcc .f1
+        ldy #0
+.f1:    sty zp2
+        dex
+        bne .f
+        jmp .skip
+.got:   lda zp1
+        clc
+        adc #SPR_GAP
+        bcc .g1
+        lda #0FFh
+.g1:    sta sl_end,y
+        iny
+        cpy #NSLOT
+        bcc .g2
+        ldy #0
+.g2:    sty sl_next
+        ; sucesos fijos anteriores a este sprite
+        lda zp1
+        sec
+        sbc #SPR_LEAD
+        sta zp0                 ; línea del suceso
+        jsr .fixed
+        ; objeto
+        ldx zp4
+        ldy zp2
+        iny
+        iny
+        tya
+        sta o_slot,x
+        asl a
+        sta o_s2,x
+        ldy zp5
+        lda ob_y,y
+        sta o_y,x
+        lda ob_x,y
+        sta o_x,x
+        lda ob_msb,y
+        sta o_msb,x
+        lda ob_fr,y
+        sta o_fr,x
+        lda ob_col,y
+        sta o_col,x
+        ldy zp7
+        lda zp0
+        sta ev_line,y
+        lda #3
+        sta ev_kind,y
+        txa
+        sta ev_arg,y
+        inc zp7
+        inc zp4
+.skip:  inc zp3
+        jmp .a
+.done:  lda #0FFh
+        sta zp0
+        jsr .fixed
+        ldy zp7
+        lda #0FFh
+        sta ev_line,y
+        lda #1
+        sta ol_ready
+        rts
+; los sucesos fijos con línea <= zp0, en orden
+.fixed: ldx zp6
+        cpx fx_n
+        bcs .fr
+        lda fx_line,x
+        cmp zp0
+        beq .fa
+        bcs .fr
+.fa:    ldy zp7
+        sta ev_line,y
+        lda fx_kind,x
+        sta ev_kind,y
+        lda fx_arg,x
+        sta ev_arg,y
+        inc zp7
+        inc zp6
+        jmp .fixed
+.fr:    rts
+fx_line0: db L_PF-1,050h,07Ah,0A4h,L_BOT
+fx_kind0: db 0,1,1,1,2
+fx_arg0:  db 0,074h,09Eh,0C8h,0
+
+; Sucesos fijos del cuadro: los de siempre y, si hay mensajes, sus filas quietas; por orden de línea.
+fx_build:
+        ldx #4
+.c:     lda fx_line0,x
+        sta fx_line,x
+        lda fx_kind0,x
+        sta fx_kind,x
+        lda fx_arg0,x
+        sta fx_arg,x
+        dex
+        bpl .c
+        lda #5
+        sta fx_n
+        ; ordenar (inserción)
+        ldx #1
+.i:     cpx fx_n
+        bcs .e
+        stx zp3
+        lda fx_line,x
+        sta zp0
+        lda fx_kind,x
+        sta zp1
+        lda fx_arg,x
+        sta zp2
+.j:     cpx #0
+        beq .p
+        lda fx_line-1,x
+        cmp zp0
+        bcc .p
+        beq .p
+        sta fx_line,x
+        lda fx_kind-1,x
+        sta fx_kind,x
+        lda fx_arg-1,x
+        sta fx_arg,x
+        dex
+        jmp .j
+.p:     lda zp0
+        sta fx_line,x
+        lda zp1
+        sta fx_kind,x
+        lda zp2
+        sta fx_arg,x
+        ldx zp3
+        inx
+        jmp .i
+.e:     rts
+; fila A del área: suceso 4 una línea antes y 5 al acabar
+.row:   asl a
+        asl a
+        asl a
+        clc
+        adc #L_PF0-1
+        ldx fx_n
+        sta fx_line,x
+        clc
+        adc #8
+        sta fx_line+1,x
+        lda #4
+        sta fx_kind,x
+        lda #5
+        sta fx_kind+1,x
+        lda #0
+        sta fx_arg,x
+        sta fx_arg+1,x
+        inx
+        inx
+        stx fx_n
+        rts
+
+; Mueve los enemigos anclados al suelo zp7 píxeles (con signo).
+anch_shift:
+        lda zp7
+        beq .r
+        ldx #0
+.e:     lda enemies+E_TYPE,x
+        cmp #0FFh
+        beq .n
+        lda enemies+E_FLAGS,x
+        and #2
+        beq .n
+        lda enemies+E_X,x
+        clc
+        adc zp7
+        sta enemies+E_X,x
+.n:     txa
+        clc
+        adc #ENEMY_SZ
+        tax
+        cpx #ENEMY_N*ENEMY_SZ
+        bcc .e
+.r:     rts
+
+; En el título y la victoria: solo el robot (si lo hay) en el sprite 2.
+spr_title:
+        lda #0
+        sta ob_n
+        lda title_robot
+        beq .a
+        lda #18+33h
+        sta ob_y
+        lda #232+60-256
+        sta ob_x
+        lda #1
+        sta ob_msb
+        lda #SPR_PTR0+SP_ROBOT_LA/4
+        sta ob_fr
+        lda #C64_ROBOT
+        sta ob_col
+        lda #1
+        sta ob_n
+.a:     jsr spr_sort
+        jmp spr_assign
+
+; ---------------------------------------------------------------- dibujo del cuadro
+render:
+        inc rcount
+        bne .rc
+        inc rcount+1
+.rc:    ; scroll fino de este dibujo: 7 - pasos desde el último carácter entero
+        lda #7
+        ldx scroll_on
+        beq .f
+        lda scroll_cnt
+        sec
+        sbc #1                   ; SCROLL_N - (SCROLL_N - cnt) ... 8 -> 7, 1 -> 0
+.f:     ldx msg_ptr              ; con mensaje, el scroll fino queda a mitad (como en la interrupción)
+        bne .fm
+        ldx msg_ptr+1
+        bne .fm
+        ldx msg2_ptr
+        bne .fm
+        ldx msg2_ptr+1
+        beq .fs
+.fm:    lda #4
+.fs:    sta xs_new
+        jsr boss_cols
+        jsr gey_chars
+        jsr compose
+        lda blit_full
+        beq .inc
+        lda #0
+        sta blit_full
+        sta cell_qn
+        jsr pf_full
+        jmp .sp
+.inc:   jsr pf_cells
+.sp:    jsr hud_draw
+        jmp spr_frame
+
+; Celdas sueltas de la cola de compose: a la pantalla y su color.
+pf_cells:
+        ldx cell_qn
+        bne .go
+        rts
+.go:    lda #0
+        sta cell_qn
+        lda #<cell_q
+        sta zp0
+        lda #>cell_q
+        sta zp1
+.l:     ldy #0
+        lda (zp0),y              ; desplazamiento (fila*32 + col)
+        sta zp2
+        iny
+        lda (zp0),y
+        sta zp3
+        iny
+        lda (zp0),y
+        sta zp4                  ; tile
+        ; fila = desp >> 5, col = desp & 31
+        lda zp2
+        and #31
+        sta zp5
+        lda zp3
+        asl zp2
+        rol a
+        asl zp2
+        rol a
+        asl zp2
+        rol a
+        tay                      ; fila
+        lda row_lo,y
+        clc
+        adc zp5
+        sta zp2
+        lda row_hi,y
+        adc #0
+        sta zp3
+        ldy #0
+        lda zp4
+        sta (zp2),y
+        tay
+        lda tcol,y
+        pha
+        lda zp3
+        clc
+        adc #(COLRAM-SCR)/256
+        sta zp3
+        pla
+        ldy #0
+        sta (zp2),y
+        lda zp0
+        clc
+        adc #3
+        sta zp0
+        bcc .n
+        inc zp1
+.n:     dex
+        bne .l
+        rts
+row_lo:
+        db <(PF_SCR+0*40),<(PF_SCR+1*40),<(PF_SCR+2*40),<(PF_SCR+3*40),<(PF_SCR+4*40),<(PF_SCR+5*40)
+        db <(PF_SCR+6*40),<(PF_SCR+7*40),<(PF_SCR+8*40),<(PF_SCR+9*40),<(PF_SCR+10*40),<(PF_SCR+11*40)
+        db <(PF_SCR+12*40),<(PF_SCR+13*40),<(PF_SCR+14*40),<(PF_SCR+15*40),<(PF_SCR+16*40),<(PF_SCR+17*40)
+row_hi:
+        db >(PF_SCR+0*40),>(PF_SCR+1*40),>(PF_SCR+2*40),>(PF_SCR+3*40),>(PF_SCR+4*40),>(PF_SCR+5*40)
+        db >(PF_SCR+6*40),>(PF_SCR+7*40),>(PF_SCR+8*40),>(PF_SCR+9*40),>(PF_SCR+10*40),>(PF_SCR+11*40)
+        db >(PF_SCR+12*40),>(PF_SCR+13*40),>(PF_SCR+14*40),>(PF_SCR+15*40),>(PF_SCR+16*40),>(PF_SCR+17*40)
+
+; Área de juego entera, fila a fila detrás del haz: se empieza cuando el haz ha pasado la primera
+; fila del área; cada fila cuesta más que lo que tarda el haz en bajar una, así que nunca se
+; adelanta y el cuadro siguiente sale entero y nuevo. El scroll fino cambia en ese cuadro.
+pf_full:
+.w:     lda 0D011h
+        bmi .w                   ; líneas 256+: demasiado tarde para acabar antes del cuadro siguiente
+        lda 0D012h
+        cmp #0B0h                ; con margen aunque los sprites roben ciclos
+        bcs .w
+        cmp #L_PF0+8
+        bcc .w
+.go:    lda fcount
+        clc
+        adc #1
+        sta xs_at
+        lda scroll_col
+        sta col_pend
+        include "pf_rows.inc"
+        rts
+
+; Colores de los jefes: zonas que cambian con el estado (como en el CPC, aquí por la RAM de color).
+boss_cols:
+        lda boss_state
+        bne .on
+        lda bc_on
+        beq .r
+        lda #0
+        sta bc_on
+.r:     rts
+.on:    lda bc_on
+        bne .act
+        ; entrada: registros del jefe
+        lda #1
+        sta bc_on
+        lda boss_kind
+        cmp #5
+        beq .t
+        lda #CEN_D022
+        sta 0D022h
+        lda #CEN_D023
+        sta 0D023h
+        jmp .act
+.t:     lda #TIT_D022
+        sta 0D022h
+        lda #TIT_D023
+        sta 0D023h
+.act:   ; destello al perder vida
+        lda boss_hp
+        cmp mz_hp
+        sta mz_hp
+        bcs .nf
+        lda #4
+        sta mz_flash
+.nf:    ldx #1                   ; zona 1: núcleo / ojo
+        lda mz_flash
+        beq .f0
+        dec mz_flash
+        jmp .z1
+.f0:    ldx #2
+        lda core_open
+        bne .z1
+        ldx #4
+.z1:    stx zc_new+1
+        lda #7
+        sta zc_new+2             ; compuertas amarillas
+        lda boss_kind
+        cmp #5
+        bne .ap
+        ; boca: blanca, roja al rugir, amarilla con la llamarada
+        ldx #1
+        lda tit_jaw
+        beq .z2
+        ldx #2
+        lda tit_flame
+        beq .z2
+        ldx #7
+.z2:    stx zc_new+2
+        ldx #3
+        lda em_hp
+        bne .z3
+        ldx #6
+.z3:    stx zc_new+3
+        ldx #3
+        lda em_hp+1
+        bne .z4
+        ldx #6
+.z4:    stx zc_new+4
+.ap:    ; ¿cambia algo? entonces tabla de color de esos tiles y redibujo
+        ldx #4
+        lda #0
+        sta zp0
+.cmp:   lda zc_new,x
+        cmp zc_cur,x
+        beq .cn
+        sta zc_cur,x
+        inc zp0
+.cn:    dex
+        bne .cmp
+        lda zp0
+        beq .ret
+        ldx #0
+.tl:    ldy bzone,x
+        beq .tn
+        lda zc_cur,y
+        ora #8
+        sta tcol+128,x
+.tn:    inx
+        cpx #127
+        bne .tl
+        lda #1
+        sta full_dirty
+.ret:   rts
+
+; Géiseres de la fase 3: los caracteres se encienden y apagan.
+gey_chars:
+        lda gey_shown
+        bne .go
+        rts
+.go:    lda #0
+        sta gey_shown
+        lda phase
+        cmp #3
+        beq .p3
+        rts
+.p3:    ldx #7
+.l:     lda #0
+        ldy gey_state
+        cpy #2
+        bne .a
+        lda ph3_chr+(T_GEY-64)*8,x
+.a:     sta CHR+T_GEY*8,x
+        lda #0
+        cpy #1
+        bcc .b
+        lda ph3_chr+(T_GEYT-64)*8,x
+.b:     sta CHR+T_GEYT*8,x
+        dex
+        bpl .l
+        rts
+
+; ---------------------------------------------------------------- pantalla y marcador
+cls:    ldx #0
+.l:     lda #0
+        sta SCR,x
+        sta SCR+100h,x
+        sta SCR+200h,x
+        sta SCR+2E8h,x
+        lda #1
+        sta COLRAM,x
+        sta COLRAM+100h,x
+        sta COLRAM+200h,x
+        sta COLRAM+2E8h,x
+        inx
+        bne .l
+        rts
+
+; Texto FFh-terminado (zp0/zp1) en fila Y, columna X (de pantalla), color A.
+print_at:
+        sta zp4
+        lda scr_lo,y
+        sta zp2
+        lda scr_hi,y
+        sta zp3
+        txa
+        clc
+        adc zp2
+        sta zp2
+        bcc .a
+        inc zp3
+.a:     ldy #0
+.l:     lda (zp0),y
+        cmp #0FFh
+        beq .e
+        sta (zp2),y
+        lda zp3
+        pha
+        clc
+        adc #(COLRAM-SCR)/256
+        sta zp3
+        lda zp4
+        sta (zp2),y
+        pla
+        sta zp3
+        iny
+        jmp .l
+.e:     rts
+; Centrado en 40 columnas.
+print_center:
+        sta zp6
+        sty zp5
+        ldy #0
+.c:     lda (zp0),y
+        cmp #0FFh
+        beq .n
+        iny
+        jmp .c
+.n:     sty zp4
+        lda #40
+        sec
+        sbc zp4
+        lsr a
+        tax
+        ldy zp5
+        lda zp6
+        jmp print_at
+scr_lo: db <(SCR+0),<(SCR+40),<(SCR+80),<(SCR+120),<(SCR+160),<(SCR+200),<(SCR+240),<(SCR+280)
+        db <(SCR+320),<(SCR+360),<(SCR+400),<(SCR+440),<(SCR+480),<(SCR+520),<(SCR+560),<(SCR+600)
+        db <(SCR+640),<(SCR+680),<(SCR+720),<(SCR+760),<(SCR+800),<(SCR+840),<(SCR+880),<(SCR+920),<(SCR+960)
+scr_hi: db >(SCR+0),>(SCR+40),>(SCR+80),>(SCR+120),>(SCR+160),>(SCR+200),>(SCR+240),>(SCR+280)
+        db >(SCR+320),>(SCR+360),>(SCR+400),>(SCR+440),>(SCR+480),>(SCR+520),>(SCR+560),>(SCR+600)
+        db >(SCR+640),>(SCR+680),>(SCR+720),>(SCR+760),>(SCR+800),>(SCR+840),>(SCR+880),>(SCR+920),>(SCR+960)
+
+; Puntuación BCD de 3 bytes (zp0/zp1) en 7 cifras desde la columna X, fila Y, color A.
+print_score:
+        sta zp4
+        lda scr_lo,y
+        sta zp2
+        lda scr_hi,y
+        sta zp3
+        txa
+        clc
+        adc zp2
+        sta zp2
+        bcc .a
+        inc zp3
+.a:     ldx #0
+        ldy #0
+.b:     sty zp5
+        ldy #0
+        lda (zp0),y
+        ldy zp5
+        pha
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr .dig
+        pla
+        and #15
+        jsr .dig
+        inc zp0
+        bne .c
+        inc zp1
+.c:     inx
+        cpx #3
+        bne .b
+        lda #0
+.dig:   clc
+        adc #FONT_BASE+1
+        sta (zp2),y
+        lda zp3
+        pha
+        clc
+        adc #(COLRAM-SCR)/256
+        sta zp3
+        lda zp4
+        sta (zp2),y
+        pla
+        sta zp3
+        iny
+        rts
+
+hud_draw:
+        lda hud_dirty
+        bne .go
+        rts
+.go:    lda #0
+        sta hud_dirty
+        ; fila 1: 1UP puntos ... HI récord
+        lda #<str_h_pts
+        sta zp0
+        lda #>str_h_pts
+        sta zp1
+        ldx #4+4
+        ldy #1
+        lda #1
+        jsr print_at
+        lda #<score
+        sta zp0
+        lda #>score
+        sta zp1
+        ldx #4+8
+        ldy #1
+        lda #7
+        jsr print_score
+        lda #<str_h_hi
+        sta zp0
+        lda #>str_h_hi
+        sta zp1
+        ldx #4+18
+        ldy #1
+        lda #1
+        jsr print_at
+        lda #<hiscore
+        sta zp0
+        lda #>hiscore
+        sta zp1
+        ldx #4+21
+        ldy #1
+        lda #2
+        jsr print_score
+        ; fila 22: VIDAS ARMA FASE y escudo/misil
+        lda #<str_h_vid
+        sta zp0
+        lda #>str_h_vid
+        sta zp1
+        ldx #4+3
+        ldy #22
+        lda #1
+        jsr print_at
+        lda #<str_h_arma
+        sta zp0
+        lda #>str_h_arma
+        sta zp1
+        ldx #4+12
+        ldy #22
+        lda #1
+        jsr print_at
+        lda #<str_h_fase
+        sta zp0
+        lda #>str_h_fase
+        sta zp1
+        ldx #4+20
+        ldy #22
+        lda #1
+        jsr print_at
+        lda lives
+        ldx #4+9
+        jsr .num
+        lda weapon
+        ldx #4+17
+        jsr .num
+        lda phase
+        ldx #4+25
+        jsr .num
+        lda #FONT_BASE
+        ldx shield
+        beq .s
+        lda #FONT_BASE+29
+.s:     sta SCR+22*40+4+27
+        lda #FONT_BASE
+        ldx has_missile
+        beq .m
+        lda #FONT_BASE+23
+.m:     sta SCR+22*40+4+28
+        lda #3
+        sta COLRAM+22*40+4+27
+        sta COLRAM+22*40+4+28
+        rts
+.num:   clc
+        adc #FONT_BASE+1
+        sta SCR+22*40,x
+        lda #7
+        sta COLRAM+22*40,x
+        rts
+
+; ---------------------------------------------------------------- mandos
+; Joystick 2 (arriba, abajo, izquierda, derecha, botón 1 = disparo a la derecha), segundo botón
+; (POTX, mandos de dos botones) = disparo a la izquierda; teclado: Q A O P, ESPACIO, M, H (pausa).
+read_input:
+        lda joy
+        sta joy_prev
+        lda #0FFh
+        sta 0DC02h
+        lda #0
+        sta 0DC03h
+        lda #0FFh
+        sta 0DC00h
+        lda 0DC00h
+        eor #0FFh
+        and #1Fh
+        sta zp0                  ; bits 0-4 como IN_*
+        lda 0D419h
+        cmp #80h
+        bcs .k
+        lda zp0
+        ora #20h
+        sta zp0
+.k:     ; teclado
+        lda #7Fh                 ; columna 7: Q (fila 6), ESPACIO (fila 4)
+        sta 0DC00h
+        lda 0DC01h
+        eor #0FFh
+        tax
+        and #40h
+        beq .k1
+        lda #1
+        jsr .or
+.k1:    txa
+        and #10h
+        beq .k2
+        lda #10h
+        jsr .or
+.k2:    lda #0FDh                ; columna 1: A (fila 2)
+        sta 0DC00h
+        lda 0DC01h
+        and #04h
+        bne .k3
+        lda #2
+        jsr .or
+.k3:    lda #0EFh                ; columna 4: O (fila 6), M (fila 4)
+        sta 0DC00h
+        lda 0DC01h
+        eor #0FFh
+        tax
+        and #40h
+        beq .k4
+        lda #4
+        jsr .or
+.k4:    txa
+        and #10h
+        beq .k5
+        lda #20h
+        jsr .or
+.k5:    lda #0DFh                ; columna 5: P (fila 1)
+        sta 0DC00h
+        lda 0DC01h
+        and #02h
+        bne .k6
+        lda #8
+        jsr .or
+.k6:    lda #0F7h                ; columna 3: H (fila 5)
+        sta 0DC00h
+        lda 0DC01h
+        and #20h
+        bne .k7
+        lda #40h
+        jsr .or
+.k7:    lda #0FFh
+        sta 0DC00h
+        lda zp0
+        sta joy
+        lda joy_prev
+        eor #0FFh
+        and joy
+        sta joy_new
+        rts
+.or:    ora zp0
+        sta zp0
+        rts
+
+; ---------------------------------------------------------------- ganchos del flujo común
+lay_phase_begin:
+        pha
+        jsr mus_stop
+        jsr cls
+        lda #0
+        sta bc_on
+        sta title_robot
+        pla
+        rts
+
+; Juego de caracteres de la fase: comunes, la fase (64+) y el jefe (128+), con su tabla de color.
+lay_phase_gfx:
+        pha
+        ; comunes 0-63
+        ldx #0
+.c0:    lda chr_common,x
+        sta CHR,x
+        lda chr_common+256,x
+        sta CHR+256,x
+        inx
+        bne .c0
+        ldx #63
+.c1:    lda col_common,x
+        sta tcol,x
+        dex
+        bpl .c1
+        ; fase: ph_pat = caracteres, ph_col = colores, tmp16 = cuántos
+        lda ph_pat
+        sta zp0
+        lda ph_pat+1
+        sta zp1
+        lda #<(CHR+64*8)
+        sta zp2
+        lda #>(CHR+64*8)
+        sta zp3
+        lda tmp16
+        asl a
+        asl a
+        asl a
+        tax                      ; bytes (<= 64*8 = 512: dos vueltas si hace falta)
+        ldy #0
+        lda tmp16
+        cmp #32
+        bcc .p1
+        ; 256 bytes primero
+.p0:    lda (zp0),y
+        sta (zp2),y
+        iny
+        bne .p0
+        inc zp1
+        inc zp3
+.p1:    cpx #0
+        beq .p2
+.p3:    lda (zp0),y
+        sta (zp2),y
+        iny
+        dex
+        bne .p3
+.p2:    lda ph_col
+        sta zp0
+        lda ph_col+1
+        sta zp1
+        ldy tmp16
+        dey
+        bmi .pc
+.p4:    lda (zp0),y
+        sta tcol+64,y
+        dey
+        bpl .p4
+.pc:    ; registros de la fase
+        lda phase
+        asl a
+        tax
+        lda phase_regs-2,x
+        sta 0D022h
+        lda phase_regs-1,x
+        sta 0D023h
+        ; jefe: Centinela (fases 1-4, su librea) o Titanio (5)
+        lda phase
+        cmp #5
+        beq .tit
+        lda #<cen_chr
+        sta zp0
+        lda #>cen_chr
+        sta zp1
+        lda #CEN_NT
+        sta zp4
+        lda phase
+        asl a
+        tax
+        lda cen_tc-2,x
+        sta zp6
+        lda cen_tc-1,x
+        sta zp7
+        lda #<cen_zone
+        sta zp2
+        lda #>cen_zone
+        sta zp3
+        jmp .bset
+.tit:   lda #<tit_chr
+        sta zp0
+        lda #>tit_chr
+        sta zp1
+        lda #TIT_NT
+        sta zp4
+        lda #<tit_tcol
+        sta zp6
+        lda #>tit_tcol
+        sta zp7
+        lda #<tit_zone
+        sta zp2
+        lda #>tit_zone
+        sta zp3
+.bset:  ldy #0
+.bz:    cpy zp4
+        bcs .bz0
+        lda (zp6),y
+        sta tcol+128,y
+        lda (zp2),y
+        sta bzone,y
+        iny
+        jmp .bz
+.bz0:   lda #0
+.bz1:   cpy #128
+        bcs .bc
+        sta bzone,y
+        sta tcol+128,y
+        iny
+        jmp .bz1
+.bc:    ; caracteres del jefe: zp4*8 bytes
+        lda #<(CHR+128*8)
+        sta zp2
+        lda #>(CHR+128*8)
+        sta zp3
+        ldx #4
+        ldy #0
+.bb:    lda (zp0),y
+        sta (zp2),y
+        iny
+        bne .bb
+        inc zp1
+        inc zp3
+        dex
+        bne .bb
+        ldx #4
+        lda #0
+.zz:    sta zc_cur,x
+        dex
+        bpl .zz
+        pla
+        rts
+cen_tc: dw cen1_tcol,cen2_tcol,cen3_tcol,cen4_tcol
+
+lay_phase_show:
+        pha
+        lda #1
+        sta hud_dirty
+        lda #0
+        sta mz_flash
+        sta xs_cur
+        lda #7
+        sta xs_pend
+        sta xs_cur
+        pla
+        rts
+
+lay_frame:
+        rts
+
+; ---------------------------------------------------------------- título
+title_init:
+        lda #GS_TITLE
+        sta game_state
+        lda #0
+        sta paused
+        jsr mus_stop
+        jsr cls
+        lda #0
+        sta 0D021h
+        ; caracteres: comunes y logotipo (64+)
+        ldx #0
+.c0:    lda chr_common,x
+        sta CHR,x
+        lda chr_common+256,x
+        sta CHR+256,x
+        inx
+        bne .c0
+        ldx #0
+.c1:    lda logo_chr,x
+        sta CHR+64*8,x
+        lda logo_chr+256,x
+        sta CHR+64*8+256,x
+        inx
+        bne .c1
+        ; récord arriba, en rojo
+        lda #<str_h_hi
+        sta zp0
+        lda #>str_h_hi
+        sta zp1
+        ldx #15
+        ldy #0
+        lda #2
+        jsr print_at
+        lda #<hiscore
+        sta zp0
+        lda #>hiscore
+        sta zp1
+        ldx #18
+        ldy #0
+        lda #2
+        jsr print_score
+        ; logotipo
+        lda #<logo0_map
+        sta zp0
+        lda #>logo0_map
+        sta zp1
+        ldx #(40-LOGO0_W)/2
+        ldy #2
+        lda #LOGO0_W
+        jsr draw_logo
+        lda #<logo1_map
+        sta zp0
+        lda #>logo1_map
+        sta zp1
+        ldx #(40-LOGO1_W)/2
+        ldy #4
+        lda #LOGO1_W
+        jsr draw_logo
+        ldx #0
+.t:     lda title_txt,x
+        sta zp0
+        lda title_txt+1,x
+        sta zp1
+        ldy title_txt+2,x
+        lda title_txt+3,x
+        stx zp7
+        jsr print_center
+        ldx zp7
+        inx
+        inx
+        inx
+        inx
+        cpx #title_txt_end-title_txt
+        bne .t
+        jsr title_diff
+        lda #1
+        sta title_robot
+        lda #MUS_TITLE
+        jmp mus_play
+title_txt:
+        dw str_title1
+        db 7,7
+        dw str_ctrl1
+        db 9,1
+        dw str_fd
+        db 11,3
+        dw str_fd1
+        db 12,1
+        dw str_fi
+        db 14,3
+        dw str_fi1
+        db 15,1
+        dw str_ctrl4
+        db 17,1
+        dw str_press
+        db 22,7
+        dw str_copy
+        db 24,15&7
+title_txt_end:
+
+title_diff:
+        lda #<str_diff
+        sta zp0
+        lda #>str_diff
+        sta zp1
+        ldy #19
+        lda #3
+        jsr print_center
+        lda #<str_normal
+        ldx #>str_normal
+        ldy difficulty
+        beq .n
+        lda #<str_expert
+        ldx #>str_expert
+.n:     sta zp0
+        stx zp1
+        ldy #20
+        lda #7
+        jmp print_center
+
+; Logotipo: zp0/1 = mapa (2 filas de A caracteres), X = columna, Y = fila.
+draw_logo:
+        sta zp5
+        stx zp6
+        sty zp7
+        lda #2
+        sta zp4
+.r:     ldy zp7
+        lda scr_lo,y
+        clc
+        adc zp6
+        sta zp2
+        lda scr_hi,y
+        adc #0
+        sta zp3
+        ldy #0
+.c:     lda (zp0),y
+        sta (zp2),y
+        tax
+        lda zp3
+        pha
+        clc
+        adc #(COLRAM-SCR)/256
+        sta zp3
+        lda logo_tcol-64,x
+        sta (zp2),y
+        pla
+        sta zp3
+        iny
+        cpy zp5
+        bne .c
+        lda zp0
+        clc
+        adc zp5
+        sta zp0
+        bcc .a
+        inc zp1
+.a:     inc zp7
+        dec zp4
+        bne .r
+        rts
+
+st_title:
+        lda joy_new
+        and #(1<<IN_LEFT)|(1<<IN_RIGHT)
+        beq .f
+        lda difficulty
+        eor #1
+        sta difficulty
+        jsr title_diff
+        lda #SFX_MENU
+        jsr sfx_play
+.f:     lda joy_new
+        and #(1<<IN_FIRE)|(1<<IN_FIRE2)
+        bne .go
+        rts
+.go:    lda #0
+        sta title_robot
+        jmp new_game
+
+; ---------------------------------------------------------------- victoria
+victory:
+        jsr update_hiscore
+        lda #GS_VICTORY
+        sta game_state
+        jsr cls
+        lda #0
+        sta bc_on
+        ldx #0
+.t:     lda vic_txt,x
+        sta zp0
+        lda vic_txt+1,x
+        sta zp1
+        ldy vic_txt+2,x
+        lda vic_txt+3,x
+        stx zp7
+        jsr print_center
+        ldx zp7
+        inx
+        inx
+        inx
+        inx
+        cpx #vic_txt_end-vic_txt
+        bne .t
+        lda #<str_puntos
+        sta zp0
+        lda #>str_puntos
+        sta zp1
+        ldx #13
+        ldy #14
+        lda #1
+        jsr print_at
+        lda #<score
+        sta zp0
+        lda #>score
+        sta zp1
+        ldx #20
+        ldy #14
+        lda #7
+        jsr print_score
+        lda #1
+        sta title_robot
+        lda #MUS_VICTORY
+        jmp mus_play
+vic_txt:
+        dw str_v1
+        db 4,7
+        dw str_v2
+        db 7,1
+        dw str_v3
+        db 9,1
+        dw str_v4
+        db 11,1
+        dw str_v5
+        db 17,3
+        dw str_copy
+        db 21,7
+vic_txt_end:
+
+st_victory:
+        lda joy_new
+        and #(1<<IN_FIRE)|(1<<IN_FIRE2)
+        bne .go
+        rts
+.go:    lda #0
+        sta title_robot
+        jmp title_init
+
+; ---------------------------------------------------------------- sonido
+        include "c64_sound.s65"
+
+; ---------------------------------------------------------------- núcleo y datos
+        include "../boss_geo.inc"
+        include "z80rt.s65"
+        include "core_mano.s65"
+        include "../../build/c64core.s65"
+        include "../c64_data.inc"
+        include "../c64_music.inc"
+code_end:
+        assert code_end <= 0C000h
+
+RAM_ORG     equ 0E000h
+        org RAM_ORG
+        include "../ram.inc"
+        align 256
+tcol:           ds 256          ; color de cada tile (RAM de color)
+vbl:            ds 1
+idle:           ds 2
+rcount:         ds 2
+fcount:         ds 1
+nticks:         ds 1
+irq_top:        ds 1
+ol_back:        ds 1            ; lista que se está mostrando (0/1)
+ol_ready:       ds 1
+ol_w:           ds 1
+xs_cur:         ds 1
+xs_pend:        ds 1
+xs_at:          ds 1
+xs_new:         ds 1
+xs_frame:       ds 1
+fx_n:           ds 1
+fx_line:        ds 9
+fx_kind:        ds 9
+fx_arg:         ds 9
+col_pend:       ds 1
+col_cur:        ds 1
+title_robot:    ds 1
+bc_on:          ds 1
+zc_cur:         ds 5
+zc_new:         ds 5
+bzone:          ds 128
+sl_end:         ds NSLOT
+sl_next:        ds 1
+ob_n:           ds 1
+ob_y:           ds OBJ_MAX
+ob_x:           ds OBJ_MAX
+ob_msb:         ds OBJ_MAX
+ob_fr:          ds OBJ_MAX
+ob_col:         ds OBJ_MAX
+ob_ord:         ds OBJ_MAX
+o_slot:         ds 2*OBJ_MAX
+o_s2:           ds 2*OBJ_MAX
+o_y:            ds 2*OBJ_MAX
+o_x:            ds 2*OBJ_MAX
+o_msb:          ds 2*OBJ_MAX
+o_fr:           ds 2*OBJ_MAX
+o_col:          ds 2*OBJ_MAX
+ev_line:        ds 2*EV_MAX
+ev_kind:        ds 2*EV_MAX
+ev_arg:         ds 2*EV_MAX
+ei:             ds 1
+        include "c64_snd_ram.inc"
+c64_ram_end:
+        assert c64_ram_end <= 0FFF0h
+img_end equ code_end

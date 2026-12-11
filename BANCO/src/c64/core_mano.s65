@@ -1,0 +1,38 @@
+; ================================================================ rutinas del núcleo escritas a mano en 6502
+; (el traductor las salta: ver las líneas ;@mano)
+;@mano add_score
+;@transparente set_dirty
+
+; DE = puntos/10 en BCD (D alto, E bajo). Suma en decimal y da vida extra a 20000 y 60000.
+add_score:
+        sed
+        clc
+        lda score+2
+        adc _e
+        sta score+2
+        lda score+1
+        adc _d
+        sta score+1
+        lda score
+        adc #0
+        sta score
+        cld
+        lda #1
+        sta hud_dirty
+        lda next_extra
+        cmp #2
+        bcs .r
+        tax
+        lda score
+        bne .give
+        lda score+1
+        cmp extra_thr,x
+        bcc .r
+.give:  inc next_extra
+        lda lives
+        cmp #5
+        bcs .r
+        inc lives
+        lda #SFX_EXTRA
+        jmp sfx_play
+.r:     rts

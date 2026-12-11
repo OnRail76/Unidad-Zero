@@ -1,0 +1,7 @@
+UNIDAD ZERO — BSO MSX1 PSG
+7 composiciones originales.
+01–04: bucle en el reproductor. 05–07: reproducción única.
+Cada carpeta contiene PSG, WAV, BIN y AYRAW.
+Integracion_Z80: reproductores y documentación originales.
+Se excluyen las conversiones preliminares V1–V4 y el audio de referencia externo.
+No se han modificado los archivos musicales ni probado los reproductores en hardware real.
